@@ -15,6 +15,7 @@ export const LOCAL_KEYS = [
   'aliasFormat',
   'domainOptions',
   'availableSharedDomains',
+  'customAliasRandom',
   'recipients',
   'labels',
   'lastDomainOptionsRefreshAt',

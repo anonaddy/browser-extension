@@ -1,30 +1,40 @@
 import browser from 'webextension-polyfill'
 import psl from 'psl'
 import { createAliasRequest, formatAliasEmail } from './assets/js/api/createAlias.js'
-import { listAliasesForSite } from './assets/js/api/findAliasForSite.js'
+import { searchAliasesForSite } from './assets/js/api/findAliasForSite.js'
 import { incrementAliasesCreatedCount } from './assets/js/aliasCreateCount.js'
 import { migrateSyncToLocal } from './assets/js/storage.js'
 import { SHARED_DOMAINS } from './assets/js/constants.js'
+import { randomAutoFill, serverRandomLength } from './assets/js/customAliasRandom.js'
+import {
+  RECENT_ALIASES,
+  SITE_ALIASES,
+  readSiteEntry,
+  writeSiteEntry,
+  clearSiteEntries,
+} from './assets/js/siteMemory.js'
 
 const CONTEXT_MENU_ID = 'addy-generate-alias'
-let iconDataUrlCache = null
 
-async function getIconDataUrl() {
-  if (iconDataUrlCache) return iconDataUrlCache
-  const url = browser.runtime.getURL('img/icon.svg')
-  const response = await fetch(url)
-  const blob = await response.blob()
-  const dataUrl = await new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result)
-    reader.onerror = reject
-    reader.readAsDataURL(blob)
-  })
-  iconDataUrlCache = dataUrl
-  return dataUrl
+/** Requests still running, by key */
+const inFlight = new Map()
+
+/**
+ * Run one request per key at a time. A second caller while it runs gets the
+ * same result, so a repeated shortcut press or a click on a second field does
+ * not search twice or create two aliases.
+ */
+function shareInFlight(key, run) {
+  const running = inFlight.get(key)
+  if (running) return running
+  const promise = Promise.resolve()
+    .then(run)
+    .finally(() => inFlight.delete(key))
+  inFlight.set(key, promise)
+  return promise
 }
 
-function deriveCustomLocalPartFromHostname(hostname, autoFillLocalPart) {
+function deriveCustomLocalPartFromHostname(hostname, autoFillLocalPart, serverAddsRandom) {
   if (!hostname || !autoFillLocalPart) return ''
   const parsed = psl.parse(hostname)
   const sld = parsed && typeof parsed.sld === 'string' ? parsed.sld : ''
@@ -33,20 +43,20 @@ function deriveCustomLocalPartFromHostname(hostname, autoFillLocalPart) {
   if (autoFillLocalPart === 'sld') return sld
   if (autoFillLocalPart === 'domain') return domain
   if (autoFillLocalPart === 'full') return hostname
-  if (autoFillLocalPart === 'random' && sld) {
-    return `${sld}.${Math.random().toString(36).substring(2, 5)}`
-  }
+  if (autoFillLocalPart === 'random') return randomAutoFill(sld, serverAddsRandom)
   return ''
 }
 
 async function createQuickAlias(description = '', hostname = '') {
   await migrateSyncToLocal()
-  const { apiToken, instance, domain, aliasFormat } = await browser.storage.local.get({
-    apiToken: '',
-    instance: '',
-    domain: '',
-    aliasFormat: 'random_characters',
-  })
+  const { apiToken, instance, domain, aliasFormat, customAliasRandom } =
+    await browser.storage.local.get({
+      apiToken: '',
+      instance: '',
+      domain: '',
+      aliasFormat: 'random_characters',
+      customAliasRandom: null,
+    })
   const { autoFillLocalPart } = await browser.storage.sync.get({ autoFillLocalPart: '' })
 
   if (!apiToken || !instance || !domain) {
@@ -57,7 +67,11 @@ async function createQuickAlias(description = '', hostname = '') {
   let localPart = ''
 
   if (format === 'custom') {
-    localPart = deriveCustomLocalPartFromHostname(hostname, autoFillLocalPart)
+    localPart = deriveCustomLocalPartFromHostname(
+      hostname,
+      autoFillLocalPart,
+      serverRandomLength(domain, customAliasRandom) > 0
+    )
 
     // Shared domains require at least 2 chars for custom local parts.
     if (!localPart || (SHARED_DOMAINS.includes(domain) && localPart.length < 2)) {
@@ -83,21 +97,34 @@ async function createQuickAlias(description = '', hostname = '') {
 }
 
 const RECENT_ALIAS_MS = 10 * 60 * 1000
-const recentAliasByHost = new Map()
+/** Long enough for a second field on the same page, e.g. "confirm email" */
+const SITE_ALIASES_MS = 60 * 1000
 
-function readRecentAlias(hostname) {
-  const cached = recentAliasByHost.get(hostname)
-  if (!cached) return ''
-  if (Date.now() - cached.at > RECENT_ALIAS_MS) {
-    recentAliasByHost.delete(hostname)
-    return ''
-  }
-  return cached.email
+const readRecentAlias = (hostname) => readSiteEntry(RECENT_ALIASES, hostname, RECENT_ALIAS_MS)
+
+async function rememberAlias(hostname, email) {
+  if (!hostname || !email) return
+  await writeSiteEntry(RECENT_ALIASES, hostname, email, RECENT_ALIAS_MS)
 }
 
-function rememberAlias(hostname, email) {
-  if (!hostname || !email) return
-  recentAliasByHost.set(hostname, { email, at: Date.now() })
+/**
+ * This site's aliases from the API as { email, description }, newest first.
+ * The last answer is reused for a short while. A failed search returns none
+ * and is not saved. A 401 is thrown.
+ */
+async function searchSiteAliases(instance, apiToken, host) {
+  const cached = await readSiteEntry(SITE_ALIASES, host, SITE_ALIASES_MS)
+  if (cached) return cached
+
+  return shareInFlight(`search:${host}`, async () => {
+    const { ok, aliases } = await searchAliasesForSite({ instance, apiToken, hostname: host })
+    const found = aliases.map((alias) => ({
+      email: formatAliasEmail(alias),
+      description: alias.description || '',
+    }))
+    if (ok) await writeSiteEntry(SITE_ALIASES, host, found, SITE_ALIASES_MS)
+    return found
+  })
 }
 
 /**
@@ -118,13 +145,13 @@ async function findSiteAliases(hostname) {
     if (!found.some((alias) => alias.email === email)) found.push({ email, description })
   }
   // Aliases made here are described with the hostname
-  const recent = readRecentAlias(host)
+  const recent = await readRecentAlias(host)
   if (recent) add(recent, host)
 
   if (apiToken && instance) {
     try {
-      const matches = await listAliasesForSite({ instance, apiToken, hostname: host })
-      matches.forEach((alias) => add(formatAliasEmail(alias), alias.description || ''))
+      const matches = await searchSiteAliases(instance, apiToken, host)
+      matches.forEach((alias) => add(alias.email, alias.description))
     } catch (err) {
       if (err && err.code === 'UNAUTHENTICATED') throw err
     }
@@ -132,21 +159,25 @@ async function findSiteAliases(hostname) {
   return found
 }
 
-async function createSiteAlias(hostname) {
+function createSiteAlias(hostname) {
   const host = typeof hostname === 'string' ? hostname.trim() : ''
-  const aliasEmail = await createQuickAlias(host, host)
-  rememberAlias(host, aliasEmail)
-  return aliasEmail
+  return shareInFlight(`create:${host}`, async () => {
+    const aliasEmail = await createQuickAlias(host, host)
+    await rememberAlias(host, aliasEmail)
+    return aliasEmail
+  })
 }
 
 /** For the shortcut and context menu: reuse the newest site alias, or create one. */
-async function resolveAliasForSite(hostname) {
-  const [existing] = await findSiteAliases(hostname)
-  if (existing) {
-    rememberAlias(hostname, existing.email)
-    return { aliasEmail: existing.email, created: false }
-  }
-  return { aliasEmail: await createSiteAlias(hostname), created: true }
+function resolveAliasForSite(hostname) {
+  return shareInFlight(`resolve:${hostname}`, async () => {
+    const [existing] = await findSiteAliases(hostname)
+    if (existing) {
+      await rememberAlias(hostname, existing.email)
+      return { aliasEmail: existing.email, created: false }
+    }
+    return { aliasEmail: await createSiteAlias(hostname), created: true }
+  })
 }
 
 function getHostnameFromTab(tab) {
@@ -167,34 +198,61 @@ async function getActiveTab() {
   }
 }
 
+/** Ask the page to copy the text. False when it could not, or has no content script. */
+async function copyInTab(tab, text) {
+  if (!tab || !tab.id) return false
+  try {
+    // Top frame only, so third-party iframes never receive the alias.
+    const response = await browser.tabs.sendMessage(
+      tab.id,
+      { type: 'COPY_TO_CLIPBOARD', text },
+      { frameId: 0 }
+    )
+    return Boolean(response && response.copied)
+  } catch (_) {
+    // No content script here: a browser page, an extension store, or a tab
+    // that was open before the extension was installed
+    return false
+  }
+}
+
+/** Tabs with a shortcut or menu request still running, so a repeat is ignored */
+const copyingForTabs = new Set()
+
 async function createAndCopyAliasForTab(tab) {
   const hostname = getHostnameFromTab(tab)
-  const { aliasEmail, created } = await resolveAliasForSite(hostname)
+  const key = `${tab && tab.id}:${hostname}`
+  if (copyingForTabs.has(key)) return
+  copyingForTabs.add(key)
 
-  if (tab && tab.id) {
-    try {
-      // Top frame only, so third-party iframes never receive the alias.
-      await browser.tabs.sendMessage(
-        tab.id,
-        { type: 'COPY_TO_CLIPBOARD', text: aliasEmail },
-        { frameId: 0 }
+  try {
+    const { aliasEmail, created } = await resolveAliasForSite(hostname)
+    const copied = await copyInTab(tab, aliasEmail)
+
+    if (!copied) {
+      // Shown even with notifications off, or the alias would be lost without a word
+      await showErrorNotification(
+        created
+          ? `Alias created but not copied: ${aliasEmail}. Open the addy.io extension to copy it.`
+          : `Could not copy ${aliasEmail} on this page. Open the addy.io extension to copy it.`
       )
-    } catch (_) {
-      // Content script might not be loaded; clipboard from background is limited
+      return
     }
+
+    const { showAliasCreatedNotification } = await browser.storage.sync.get({
+      showAliasCreatedNotification: true,
+    })
+    if (showAliasCreatedNotification === false) return
+
+    await browser.notifications.create({
+      type: 'basic',
+      iconUrl: browser.runtime.getURL('img/icon_128.png'),
+      title: 'addy.io',
+      message: created ? `Alias created: ${aliasEmail}` : `Existing alias copied: ${aliasEmail}`,
+    })
+  } finally {
+    copyingForTabs.delete(key)
   }
-
-  const { showAliasCreatedNotification } = await browser.storage.sync.get({
-    showAliasCreatedNotification: true,
-  })
-  if (showAliasCreatedNotification === false) return
-
-  await browser.notifications.create({
-    type: 'basic',
-    iconUrl: browser.runtime.getURL('img/icon_128.png'),
-    title: 'addy.io',
-    message: created ? `Alias created: ${aliasEmail}` : `Existing alias copied: ${aliasEmail}`,
-  })
 }
 
 async function openExtensionViaCommand() {
@@ -308,6 +366,10 @@ browser.storage.onChanged.addListener((changes, areaName) => {
   if (relevant) {
     syncContextMenuVisibility().catch(() => {})
   }
+  // Another account's aliases must not be offered after signing in again
+  if (areaName === 'local' && (changes.apiToken || changes.instance)) {
+    clearSiteEntries([RECENT_ALIASES, SITE_ALIASES])
+  }
 })
 
 syncContextMenuVisibility().catch(() => {})
@@ -377,12 +439,6 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         showErrorNotification(msg)
         sendResponse({ error: msg })
       })
-    return true
-  }
-  if (message.type === 'GET_ICON_DATA_URL') {
-    getIconDataUrl()
-      .then((dataUrl) => sendResponse({ dataUrl }))
-      .catch((err) => sendResponse({ error: err.message }))
     return true
   }
 })

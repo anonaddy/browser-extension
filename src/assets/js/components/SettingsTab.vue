@@ -342,6 +342,10 @@
         </svg>
       </div>
     </div>
+    <p class="mt-1 text-xs text-grey-500 dark:text-grey-300">
+      If addy.io adds random characters to the alias (shared domains, or your account's Random
+      Characters on Custom Aliases setting), the random extension is left off.
+    </p>
   </div>
 
   <button

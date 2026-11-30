@@ -187,8 +187,10 @@
               ? '(Subscribe to unlock for shared domain aliases)'
               : ''
           }}{{
-            formatOption.value === 'custom' && sharedDomainSelected && subscribedOrSelfHosting
-              ? '(5 random characters will be added)'
+            formatOption.value === 'custom' &&
+            customAliasRandomLength &&
+            (!sharedDomainSelected || subscribedOrSelfHosting)
+              ? `(${customAliasRandomLength} random characters will be added)`
               : ''
           }}
         </option>
@@ -223,8 +225,7 @@
             class="cursor-pointer text-indigo-700 hover:text-indigo-900 dark:text-white dark:hover:text-grey-100"
             title="Click to use suggestion"
             @click="localPart = suggestion"
-            >{{ suggestion }}</span
-          >{{ i == localPartSuggestionsForCreate.length - 1 ? '' : ', ' }}
+            >{{ suggestion }}</span>{{ i == localPartSuggestionsForCreate.length - 1 ? '' : ', ' }}
         </span>
       </p>
     </div>

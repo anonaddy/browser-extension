@@ -18,6 +18,8 @@ import { createAliasRequest, formatAliasEmail } from './api/createAlias.js'
 import { findAliasForSite, siteSearchTerm } from './api/findAliasForSite.js'
 import { claimRateExtensionLink, incrementAliasesCreatedCount } from './aliasCreateCount.js'
 import { LOCAL_KEYS, migrateSyncToLocal } from './storage.js'
+import { parseCustomAliasRandom, serverRandomLength } from './customAliasRandom.js'
+import { SITE_ALIASES, clearSiteEntries } from './siteMemory.js'
 import { apiRequest } from './api/request.js'
 import { SHARED_DOMAINS, OFFICIAL_INSTANCES, DEFAULT_INSTANCE, detectBrowser } from './constants.js'
 const { notify } = useNotification()
@@ -116,6 +118,8 @@ const domain = ref('')
 const domainOptions = ref([])
 // Shared domains the account plan can use. domain-options omits hidden domains from domainOptions.
 const availableSharedDomains = ref(null)
+// The account's random characters setting for custom aliases. null until /account-details loads.
+const customAliasRandom = ref(null)
 const recipients = ref([])
 const labels = ref([])
 const createAliasRecipientIds = ref([])
@@ -272,6 +276,9 @@ const maybeAutoRefreshDomainAndRecipients = async () => {
       !domainOptionsLoading.value
     ) {
       refreshTasks.push(getAliasDomainOptions(apiToken.value, instance.value, false, true))
+    } else if (customAliasRandom.value === null) {
+      // Accounts signed in before this setting was read
+      refreshTasks.push(getCustomAliasRandomSettings())
     }
     if (
       (shouldAutoRefresh(lastRecipientsRefreshAt) || !recipients.value.length) &&
@@ -362,6 +369,21 @@ const aliasToViewHasSharedDomain = computed(() => {
   return SHARED_DOMAINS.includes(aliasToView.value.domain)
 })
 const sharedDomainSelected = computed(() => SHARED_DOMAINS.includes(domain.value))
+/** Random characters the server adds to a custom alias on the selected domain, or 0. */
+const customAliasRandomLength = computed(() =>
+  serverRandomLength(domain.value, customAliasRandom.value)
+)
+
+/**
+ * Local part for an autofill option. "random" drops the extension's own suffix
+ * when the server adds random characters, so the alias does not get two.
+ */
+const autoFillValue = (key) => {
+  if (key === 'random' && customAliasRandomLength.value > 0) {
+    return localPartAutoFill.value.sld
+  }
+  return localPartAutoFill.value[key]
+}
 
 /** Create Alias "Click to use"; min length 2 only when custom format + shared domain (see createAlias). */
 const localPartSuggestionsForCreate = computed(() => {
@@ -424,6 +446,7 @@ const LOCAL_DEFAULTS = {
   aliasFormat: 'random_characters',
   domainOptions: [],
   availableSharedDomains: null,
+  customAliasRandom: null,
   recipients: [],
   labels: [],
 }
@@ -450,6 +473,7 @@ const localSettings = {
   aliasFormat,
   domainOptions,
   availableSharedDomains,
+  customAliasRandom,
   recipients,
   labels,
 }
@@ -525,11 +549,23 @@ watch(domain, () => {
   }
 })
 
+// The random autofill depends on whether the server adds its own suffix
+watch(customAliasRandomLength, () => {
+  if (loadingSettings) return
+  if (
+    aliasFormat.value === 'custom' &&
+    autoFillLocalPart.value === 'random' &&
+    [localPartAutoFill.value.sld, localPartAutoFill.value.random].includes(localPart.value)
+  ) {
+    localPart.value = autoFillValue('random')
+  }
+})
+
 watch(aliasFormat, (val) => {
   if (loadingSettings) return
   // If alias format changes to custom and autoFillLocalPart is enabled then update localPart
   if (val === 'custom' && autoFillLocalPart.value !== '') {
-    localPart.value = localPartAutoFill.value[autoFillLocalPart.value]
+    localPart.value = autoFillValue(autoFillLocalPart.value)
   } else {
     localPart.value = ''
   }
@@ -548,7 +584,7 @@ watch(showAliasStatus, (val, oldVal) => {
 watch(autoFillLocalPart, (val) => {
   if (loadingSettings) return
   if (aliasFormat.value === 'custom' && val !== '') {
-    localPart.value = localPartAutoFill.value[val]
+    localPart.value = autoFillValue(val)
   }
 })
 
@@ -616,6 +652,18 @@ const applyDomainOptionsData = (data) => {
   }
   domain.value = data.defaultAliasDomain ? data.defaultAliasDomain : data.data[0]
   aliasFormat.value = data.defaultAliasFormat ? data.defaultAliasFormat : 'random_characters'
+}
+
+/** Read the account's random characters setting for custom aliases. Failures keep the last value. */
+const getCustomAliasRandomSettings = async (options = {}) => {
+  try {
+    const response = await apiFetch('/account-details', options)
+    if (response.status !== 200) return
+    const { data } = await response.json()
+    customAliasRandom.value = parseCustomAliasRandom(data)
+  } catch (err) {
+    console.log(err)
+  }
 }
 
 const lookupExistingAliasForSite = async () => {
@@ -691,7 +739,7 @@ const getCurrentTabHostname = async () => {
 
       // Set the alias local part if the format is custom and autoFill is enabled
       if (aliasFormat.value === 'custom' && autoFillLocalPart.value !== '') {
-        const filled = localPartAutoFill.value[autoFillLocalPart.value]
+        const filled = autoFillValue(autoFillLocalPart.value)
         if (filled && (!sharedDomainSelected.value || String(filled).length >= 2)) {
           localPart.value = filled
         }
@@ -795,6 +843,13 @@ const saveAliasCache = (data) =>
     .catch((err) => console.log(err))
 
 /**
+ * The background script reuses a site's alias search for a minute. Drop those
+ * after a change here, so the field icon does not offer an alias that was just
+ * deactivated or deleted, or miss one that was just created.
+ */
+const forgetSiteAliasSearches = () => clearSiteEntries([SITE_ALIASES])
+
+/**
  * One alias can be held more than once: in the list, as the alias being
  * viewed, and as this site's alias on the Create Alias tab. Apply a change to
  * every copy, and to the saved list, so no view shows an old status.
@@ -803,6 +858,7 @@ const updateAliasEverywhere = (id, changes) => {
   for (const copy of [...aliases.value, aliasToView.value, existingSiteAlias.value]) {
     if (copy && copy.id === id) Object.assign(copy, changes)
   }
+  forgetSiteAliasSearches()
   browser.storage.local
     .get({ cachedAliases: null })
     .then(({ cachedAliases }) => {
@@ -908,6 +964,7 @@ const completeLogin = async (baseUrl, data) => {
   if (domainResponse.status === 200) {
     applyDomainOptionsData(await domainResponse.json())
   }
+  getCustomAliasRandomSettings()
   success('Logged in successfully')
 }
 
@@ -1111,6 +1168,7 @@ const getAliasDomainOptions = async (token, instanceArgument, renew = false, sil
       }
 
       applyDomainOptionsData(await response.json())
+      getCustomAliasRandomSettings({ instance: instanceArgument, apiToken: token })
       await browser.storage.local.set({ lastDomainOptionsRefreshAt: Date.now() })
 
       if (
@@ -1238,6 +1296,7 @@ const createAlias = async () => {
     }
 
     aliases.value = [data].concat(aliases.value)
+    forgetSiteAliasSearches()
   } catch (err) {
     createAliasLoading.value = false
     if (err.code === 'UNAUTHENTICATED') {
@@ -1411,6 +1470,7 @@ const forgetAlias = async (alias) => {
     okStatus: 204,
     onSuccess: () => {
       aliases.value = aliases.value.filter((a) => a.id !== alias.id)
+      forgetSiteAliasSearches()
       success('Alias forgotten successfully')
     },
   })
@@ -1826,6 +1886,7 @@ const store = {
   loadSettings,
   localPart,
   localPartAutoFill,
+  customAliasRandomLength,
   localPartSuggestions,
   localPartSuggestionsForCreate,
   localSettings,
