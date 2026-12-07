@@ -84,18 +84,27 @@ async function searchSiteAliases({ instance, apiToken, host }) {
 }
 
 /**
+ * Aliases that strictly match this site, newest first, and whether the search
+ * worked. `ok` is false for a failed search, so callers can tell "no aliases"
+ * from "could not look". A 401 is thrown.
+ */
+export async function searchAliasesForSite({ instance, apiToken, hostname }) {
+  const host = String(hostname || '').trim()
+  if (!instance || !apiToken || !host) return { ok: false, aliases: [] }
+
+  const body = await searchSiteAliases({ instance, apiToken, host: siteSearchTerm(host) })
+  if (!body || !Array.isArray(body.data)) return { ok: false, aliases: [] }
+  const names = siteNames(host)
+  return { ok: true, aliases: body.data.filter((alias) => aliasMatchesSite(alias, names)) }
+}
+
+/**
  * Aliases that strictly match this site, newest first. Use this when an alias
  * may go into the page, since the plain search also matches lookalike sites.
  * Call this from a user action only. A failed search returns no aliases.
  */
-export async function listAliasesForSite({ instance, apiToken, hostname }) {
-  const host = String(hostname || '').trim()
-  if (!instance || !apiToken || !host) return []
-
-  const body = await searchSiteAliases({ instance, apiToken, host: siteSearchTerm(host) })
-  const results = body && Array.isArray(body.data) ? body.data : []
-  const names = siteNames(host)
-  return results.filter((alias) => aliasMatchesSite(alias, names))
+export async function listAliasesForSite(options) {
+  return (await searchAliasesForSite(options)).aliases
 }
 
 /**

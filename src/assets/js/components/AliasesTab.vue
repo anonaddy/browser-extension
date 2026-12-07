@@ -18,16 +18,20 @@
           localPartSuggestions[0] !== currentTabHostname &&
           String(localPartSuggestions[0]).length >= 3
         "
-        >"<span
+        >"<button
+          type="button"
           @click="((getAliasesLoading = true), (searchInput = localPartSuggestions[0]))"
           class="cursor-pointer text-indigo-700 hover:text-indigo-500 dark:text-white dark:hover:text-grey-50"
-          >{{ localPartSuggestions[0] }}</span
+        >
+          {{ localPartSuggestions[0] }}</button
         >" or</span
       >
-      "<span
+      "<button
+        type="button"
         @click="((getAliasesLoading = true), (searchInput = currentTabHostname))"
         class="cursor-pointer text-indigo-700 hover:text-indigo-500 dark:text-white dark:hover:text-grey-50"
-        >{{ currentTabHostname }}</span
+      >
+        {{ currentTabHostname }}</button
       >"?
     </div>
 
@@ -82,7 +86,11 @@
         >
           <div
             @click="viewAlias(alias)"
-            class="flex h-full grow cursor-pointer items-center truncate py-1 pl-2"
+            @keydown.enter.self.prevent="viewAlias(alias)"
+            @keydown.space.self.prevent="viewAlias(alias)"
+            role="button"
+            tabindex="0"
+            class="flex h-full grow cursor-pointer items-center truncate py-1 pl-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-500"
             title="View Alias Details"
           >
             <div
@@ -113,8 +121,7 @@
                 </span>
                 <span class="font-semibold text-indigo-800 dark:text-indigo-100">{{
                   getAliasLocalPart(alias)
-                }}</span
-                ><span>@{{ alias.domain }}</span>
+                }}</span><span>@{{ alias.domain }}</span>
               </div>
               <div
                 v-if="alias.description || (alias.labels || []).length"
@@ -151,13 +158,15 @@
           </div>
 
           <div class="flex h-full flex-none items-center py-1 pr-2">
-            <div
+            <button
+              type="button"
               class="cursor-pointer text-grey-400 dark:text-grey-200"
               title="Copy Alias"
+              :aria-label="`Copy ${formatAliasEmail(alias)}`"
               @click="copyToClipboard(formatAliasEmail(alias))"
             >
               <clipboard />
-            </div>
+            </button>
           </div>
         </div>
       </div>

@@ -40,8 +40,7 @@
           >
             <span class="font-semibold text-indigo-800 dark:text-indigo-100">{{
               getAliasLocalPart(aliasToView)
-            }}</span
-            ><span>@{{ aliasToView.domain }}</span>
+            }}</span><span>@{{ aliasToView.domain }}</span>
           </div>
         </div>
 

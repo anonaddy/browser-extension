@@ -1,6 +1,6 @@
 // A fake WebExtension API, so the built popup, background and content scripts
 // can run in an ordinary page under test. Tests set window.__addyTest first:
-//   { local, sync, tabUrl }
+//   { local, sync, session, tabUrl, missingApis, missingStorageAreas }
 // Everything the scripts do through the API is recorded in window.__addyLog.
 ;(() => {
   const config = window.__addyTest || {}
@@ -98,6 +98,7 @@
     storage: {
       local: storageArea('local', config.local),
       sync: storageArea('sync', config.sync),
+      session: storageArea('session', config.session),
       onChanged: { addListener: (l) => changeListeners.push(l) },
     },
     tabs: {
@@ -137,6 +138,8 @@
   }
   // e.g. ['contextMenus', 'commands'] to act like Firefox for Android
   for (const name of config.missingApis || []) delete window.browser[name]
+  // e.g. ['session'] to act like a browser without storage.session
+  for (const name of config.missingStorageAreas || []) delete window.browser.storage[name]
 
   // webextension-polyfill refuses to load unless this looks like an extension
   window.chrome = { runtime: { id: 'test' } }

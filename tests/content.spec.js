@@ -1,4 +1,14 @@
-import { test, expect, openSignupPage, signedIn, alias, email, addyLog } from './fixtures.js'
+import {
+  test,
+  expect,
+  openSignupPage,
+  signedIn,
+  alias,
+  email,
+  addyLog,
+  storage,
+  SIGNUP_URL,
+} from './fixtures.js'
 
 // The background and content scripts run together on https://github.com/signup.
 
@@ -33,6 +43,14 @@ async function pickerOptions(page) {
 const fieldValue = (page, id = 'email') => page.locator(`#${id}`).inputValue()
 const aliasPosts = (api) =>
   api.requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/aliases')
+const aliasSearches = (api) =>
+  api.requests.filter((r) => r.method === 'GET' && r.path === '/api/v1/aliases')
+const pressShortcut = (page, times = 1) =>
+  page.evaluate((n) => {
+    for (let i = 0; i < n; i++) {
+      window.browser.commands.onCommand._listeners.forEach((l) => l('create_and_copy_alias'))
+    }
+  }, times)
 
 test('adds the icon to fields in the page, a shadow root, a dialog and later fields', async ({
   page,
@@ -102,7 +120,7 @@ test('works without context menus or commands, as on Firefox for Android', async
   page,
   api,
 }) => {
-  // openSignupPage waits for the icon, which needs the background to answer
+  // Filling the field needs the background script, which must have loaded without them
   await openSignupPage(page, { missingApis: ['contextMenus', 'commands'] })
   await clickIcon(page)
   await expect.poll(() => fieldValue(page)).toBe('new1@addy.io')
@@ -275,9 +293,7 @@ test('the shortcut copies the newest site alias in the top frame only', async ({
   api.aliases = [site]
   await openSignupPage(page)
 
-  await page.evaluate(() =>
-    window.browser.commands.onCommand._listeners.forEach((l) => l('create_and_copy_alias'))
-  )
+  await pressShortcut(page)
 
   await expect.poll(async () => (await addyLog(page)).tabMessages.length).toBe(1)
   const { tabMessages, notifications } = await addyLog(page)
@@ -289,4 +305,171 @@ test('the shortcut copies the newest site alias in the top frame only', async ({
     .poll(async () => (await addyLog(page)).notifications)
     .toEqual([`Existing alias copied: ${email(site)}`])
   expect(aliasPosts(api)).toHaveLength(0)
+})
+
+test('the shortcut says so when the page could not copy the alias', async ({ page, api }) => {
+  const site = alias({ description: 'github.com' })
+  api.aliases = [site]
+  // Notifications are off, but a failed copy is still reported
+  await openSignupPage(page, { sync: { showAliasCreatedNotification: false } })
+  await page.evaluate(() => (document.execCommand = () => false))
+
+  await pressShortcut(page)
+
+  await expect
+    .poll(async () => (await addyLog(page)).notifications)
+    .toEqual([`Could not copy ${email(site)} on this page. Open the addy.io extension to copy it.`])
+})
+
+test('the shortcut says so when a new alias could not be copied', async ({ page, api }) => {
+  await openSignupPage(page)
+  await page.evaluate(() => (document.execCommand = () => false))
+
+  await pressShortcut(page)
+
+  await expect
+    .poll(async () => (await addyLog(page)).notifications)
+    .toEqual(['Alias created but not copied: new1@addy.io. Open the addy.io extension to copy it.'])
+})
+
+test('the shortcut puts focus back where it was after copying', async ({ page, api }) => {
+  api.aliases = [alias({ description: 'github.com' })]
+  await openSignupPage(page)
+  await page.locator('#email').focus()
+
+  await pressShortcut(page)
+
+  await expect.poll(async () => (await addyLog(page)).notifications.length).toBe(1)
+  await expect(page.locator('#email')).toBeFocused()
+  await expect(page.locator('textarea')).toHaveCount(0)
+})
+
+test('pressing the shortcut twice creates one alias and one notification', async ({
+  page,
+  api,
+}) => {
+  await openSignupPage(page)
+
+  await pressShortcut(page, 2)
+
+  await expect
+    .poll(async () => (await addyLog(page)).notifications)
+    .toEqual(['Alias created: new1@addy.io'])
+  await page.waitForTimeout(300)
+  expect(aliasPosts(api)).toHaveLength(1)
+  expect((await addyLog(page)).notifications).toHaveLength(1)
+})
+
+test('loading a page does not message the background script', async ({ page, api }) => {
+  await openSignupPage(page)
+  await expect(page.locator('.addy-io-extension-icon').first()).toHaveAttribute(
+    'src',
+    /^data:image\/svg\+xml;base64,/
+  )
+  expect((await addyLog(page)).sentMessages).toEqual([])
+  expect(api.requests).toEqual([])
+})
+
+test.describe('site memory', () => {
+  const site = alias({ description: 'github.com' })
+
+  test("reuses a site's alias search for a second field", async ({ page, api }) => {
+    api.aliases = [site]
+    await openSignupPage(page)
+
+    await clickIcon(page)
+    await expect(page.locator(PICKER)).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator(PICKER)).toHaveCount(0)
+
+    await clickIcon(page, 'shadow-email')
+    await expect(page.locator(PICKER)).toBeVisible()
+    expect(await pickerOptions(page)).toEqual([email(site), 'Create new alias'])
+    expect(aliasSearches(api)).toHaveLength(1)
+  })
+
+  test('does not keep a search that failed', async ({ page, api }) => {
+    api.aliases = [site]
+    const search = api.handlers.get('GET /api/v1/aliases')
+    let fail = true
+    api.on('GET /api/v1/aliases', (route, ...rest) =>
+      fail ? route.fulfill({ status: 500, body: '' }) : search(route, ...rest)
+    )
+    await openSignupPage(page)
+
+    // The lookup failed, so a new alias is made
+    await clickIcon(page)
+    await expect.poll(() => fieldValue(page)).toBe('new1@addy.io')
+
+    fail = false
+    await clickIcon(page, 'shadow-email')
+    await expect(page.locator(PICKER)).toBeVisible()
+    expect(await pickerOptions(page)).toEqual(['new1@addy.io', email(site), 'Create new alias'])
+  })
+
+  test('keeps a new alias in session storage, outside the background script', async ({
+    page,
+    api,
+  }) => {
+    await openSignupPage(page)
+    await clickIcon(page)
+    await expect.poll(() => fieldValue(page)).toBe('new1@addy.io')
+
+    const session = await storage(page, 'session')
+    expect(session.recentAliases['github.com'].value).toBe('new1@addy.io')
+    expect(session.siteAliases['github.com'].value).toEqual([])
+  })
+
+  test('is forgotten when the account changes', async ({ page, api }) => {
+    api.aliases = [site]
+    await openSignupPage(page)
+    await clickIcon(page)
+    await expect(page.locator(PICKER)).toBeVisible()
+    expect(Object.keys(await storage(page, 'session'))).toEqual(['siteAliases'])
+
+    await page.evaluate(() => window.browser.storage.local.set({ apiToken: 'b'.repeat(44) }))
+    await expect.poll(async () => Object.keys(await storage(page, 'session'))).toEqual([])
+  })
+
+  test('works in a browser without session storage', async ({ page, api }) => {
+    await openSignupPage(page, { missingStorageAreas: ['session'] })
+    await clickIcon(page)
+    await expect.poll(() => fieldValue(page)).toBe('new1@addy.io')
+
+    api.aliases = []
+    await clickIcon(page, 'shadow-email')
+    await expect(page.locator(PICKER)).toBeVisible()
+    expect(await pickerOptions(page)).toEqual(['new1@addy.io', 'Create new alias'])
+  })
+})
+
+test('a tab in the background is left alone until it is shown', async ({ page, api }) => {
+  await page.addInitScript(
+    (config) => {
+      window.__addyTest = config
+      window.__hidden = true
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__hidden })
+    },
+    { local: signedIn() }
+  )
+  await page.goto(SIGNUP_URL)
+
+  // Fields added while hidden are not scanned either
+  await page.evaluate(() => {
+    const input = document.createElement('input')
+    input.id = 'late-email'
+    input.type = 'email'
+    document.getElementById('later').appendChild(input)
+  })
+  await page.waitForTimeout(500)
+  await expect(page.locator('.addy-io-extension-wrapper')).toHaveCount(0)
+
+  await page.evaluate(() => {
+    window.__hidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(page.locator('.addy-io-extension-icon').first()).toBeVisible()
+  await expect
+    .poll(() => page.evaluate(() => Boolean(document.getElementById('late-email')._addyWrapper)))
+    .toBe(true)
 })

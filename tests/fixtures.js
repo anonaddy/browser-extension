@@ -29,6 +29,7 @@ export function signedIn(overrides = {}) {
     migratedFromSync: true,
     domainOptions: ['addy.io', 'anonaddy.me'],
     availableSharedDomains: ['addy.io', 'anonaddy.me'],
+    customAliasRandom: { enabled: false, length: 5 },
     recipients: [{ id: 'r1', email: 'me@example.com' }],
     labels: [{ id: 'l1', name: 'Shopping', colour: '#ff0000' }],
     lastDomainOptionsRefreshAt: Date.now(),
@@ -114,6 +115,15 @@ function createFakeApi() {
   })
   api.on('GET /api/v1/domain-options', (route) =>
     json(route, { data: ['addy.io'], defaultAliasDomain: 'addy.io', sharedDomains: ['addy.io'] })
+  )
+  api.on('GET /api/v1/account-details', (route) =>
+    json(route, {
+      data: {
+        subscription: 'pro',
+        custom_alias_random_characters: false,
+        custom_alias_random_length: 5,
+      },
+    })
   )
   api.on('GET /api/v1/recipients', (route) => json(route, { data: [] }))
   api.on('GET /api/v1/labels', (route) => json(route, { data: [] }))
@@ -219,16 +229,16 @@ export async function openPopup(page, { local = {}, sync = {}, tabUrl } = {}) {
 /** Open the GitHub signup test page with the background and content scripts running. */
 export async function openSignupPage(
   page,
-  { local = signedIn(), sync = {}, missingApis = [] } = {}
+  { local = signedIn(), sync = {}, missingApis = [], missingStorageAreas = [] } = {}
 ) {
   await page.addInitScript(
     (config) => {
       window.__addyTest = config
     },
-    { local, sync, missingApis }
+    { local, sync, missingApis, missingStorageAreas }
   )
   await page.goto(SIGNUP_URL)
-  // The icon appears once the content script has its image from the background
+  // The icon appears once the content script has read its settings
   await expect(page.locator('.addy-io-extension-icon').first()).toBeVisible()
 }
 

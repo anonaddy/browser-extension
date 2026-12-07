@@ -365,3 +365,90 @@ test.describe("this site's alias on the Create Alias tab", () => {
     await expect(page.getByRole('button', { name: 'Deactivate', exact: true })).toHaveCount(0)
   })
 })
+
+test.describe('alias list from the keyboard', () => {
+  test('a row opens with Enter or Space, and has a labelled copy button', async ({ page, api }) => {
+    const a = alias({ description: 'github.com' })
+    api.aliases = [a]
+    await openPopup(page, { local: signedIn() })
+    await expect(row(page, a)).toBeVisible()
+
+    await expect(page.getByRole('button', { name: `Copy ${email(a)}` })).toBeVisible()
+
+    for (const key of ['Enter', 'Space']) {
+      await page.getByTitle('View Alias Details').focus()
+      await page.keyboard.press(key)
+      await expect(page.getByRole('button', { name: 'Deactivate this alias' })).toBeVisible()
+      await page.getByRole('button', { name: 'Aliases' }).click()
+      await expect(row(page, a)).toBeVisible()
+    }
+  })
+
+  test('the search suggestions are buttons', async ({ page, api }) => {
+    const a = alias({ description: 'github.com' })
+    api.aliases = [a, alias({ description: 'example.com' })]
+    await openPopup(page, { local: signedIn(), tabUrl: 'https://github.com/settings' })
+    await expect(row(page, a)).toBeVisible()
+
+    await page.getByRole('button', { name: 'github.com', exact: true }).press('Enter')
+    await expect(page.getByText('Search Results (1 match)')).toBeVisible()
+  })
+})
+
+test.describe('random characters on custom aliases', () => {
+  const local = (customAliasRandom) =>
+    signedIn({
+      domain: 'me.anonaddy.com',
+      domainOptions: ['me.anonaddy.com', 'addy.io'],
+      aliasFormat: 'custom',
+      customAliasRandom,
+    })
+
+  test("shows the account's number of characters and leaves the extension's own off", async ({
+    page,
+    api,
+  }) => {
+    await openPopup(page, {
+      local: local({ enabled: true, length: 7 }),
+      sync: { autoFillLocalPart: 'random' },
+    })
+    await page.getByRole('button', { name: 'Create Alias' }).click()
+
+    await expect(page.locator('#alias_format option:checked')).toContainText(
+      '(7 random characters will be added)'
+    )
+    await expect(page.locator('#alias_local_part')).toHaveValue('github')
+  })
+
+  test('keeps the random extension when the account setting is off', async ({ page, api }) => {
+    await openPopup(page, {
+      local: local({ enabled: false, length: 7 }),
+      sync: { autoFillLocalPart: 'random' },
+    })
+    await page.getByRole('button', { name: 'Create Alias' }).click()
+
+    await expect(page.locator('#alias_format option:checked')).not.toContainText('random')
+    await expect(page.locator('#alias_local_part')).toHaveValue(/^github\.[a-z0-9]{3}$/)
+  })
+
+  test('reads the setting from the account when it is not saved yet', async ({ page, api }) => {
+    api.on('GET /api/v1/account-details', (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({
+          data: {
+            subscription: 'pro',
+            custom_alias_random_characters: true,
+            custom_alias_random_length: 4,
+          },
+        }),
+      })
+    )
+    await openPopup(page, { local: local(null) })
+
+    await expect
+      .poll(async () => (await storage(page, 'local')).customAliasRandom)
+      .toEqual({ enabled: true, length: 4 })
+  })
+})

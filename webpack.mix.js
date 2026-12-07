@@ -1,4 +1,11 @@
+const fs = require('fs')
 const mix = require('laravel-mix')
+const webpack = require('webpack')
+
+// The content script shows this icon in email fields. It is compiled in as a
+// data URL so a page load does not have to ask the background script for it.
+const iconDataUrl =
+  'data:image/svg+xml;base64,' + fs.readFileSync('src/assets/img/icon.svg').toString('base64')
 
 // Laravel Mix 6 is incompatible with webpack 5.106+ internals:
 // - WebpackBarPlugin: ProgressPlugin option validation
@@ -17,6 +24,11 @@ mix
     node: {
       global: false,
     },
+    plugins: [
+      new webpack.DefinePlugin({
+        __ADDY_ICON_DATA_URL__: JSON.stringify(iconDataUrl),
+      }),
+    ],
   })
   .copy('src/app.html', 'dist/')
   .copy('src/manifest.json', 'dist/')

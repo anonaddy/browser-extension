@@ -22,6 +22,8 @@ const SCAN_DELAY_MS = 150
 const MAX_INCREMENTAL_ROOTS = 50
 /** Fields already in the DOM can become visible later, so rescan everything at most this often */
 const FULL_SCAN_MIN_INTERVAL_MS = 2000
+/** A whole-page scan waits for the page to be idle, but no longer than this */
+const FULL_SCAN_IDLE_TIMEOUT_MS = 500
 /** Minimum size so we don't attach to hidden/honeypot inputs (e.g. inside article text) */
 const MIN_INPUT_WIDTH = 50
 const MIN_INPUT_HEIGHT = 18
@@ -62,8 +64,12 @@ function shouldSkipPage() {
   }
 }
 
-/** Data URL for the icon (set after first request to background); avoids CSP blocking extension URLs on pages */
-let iconDataUrl = null
+/**
+ * The icon as a data URL, put in at build time (see webpack.mix.js). A data URL
+ * avoids page CSPs that block extension URLs, and having it here means a page
+ * load does not have to wake the background script to ask for it.
+ */
+const ICON_DATA_URL = __ADDY_ICON_DATA_URL__
 
 /** 'inside' overlays the right side of the field. 'outside' sits to the right of the field. */
 let iconPosition = 'inside'
@@ -166,7 +172,7 @@ function untrackInput(input) {
   delete input._addyWrapper
   input.removeAttribute(HIDDEN_ATTR)
   trackedInputs.delete(input)
-  if (!trackedInputs.size) stopPositionFallback()
+  if (!trackedInputs.size) stopPositionTracking()
 }
 
 function updateButtonPosition(input, wrapper) {
@@ -227,13 +233,43 @@ function updateVisiblePositions() {
   })
 }
 
+/** Nothing can be seen in a hidden tab, so the timer only runs while the page is visible */
 function startPositionFallback() {
-  if (!fallbackTimer) fallbackTimer = setInterval(updateVisiblePositions, POSITION_FALLBACK_MS)
+  if (fallbackTimer || document.hidden) return
+  fallbackTimer = setInterval(updateVisiblePositions, POSITION_FALLBACK_MS)
 }
 
 function stopPositionFallback() {
   clearInterval(fallbackTimer)
   fallbackTimer = null
+}
+
+let trackingPositions = false
+
+/**
+ * Keep icons on their fields as the page moves. The listeners are only added
+ * once a field has an icon, so pages without email fields are left alone.
+ */
+function startPositionTracking() {
+  if (trackingPositions) return
+  trackingPositions = true
+  window.addEventListener('scroll', schedulePositionUpdate, { passive: true, capture: true })
+  window.addEventListener('resize', schedulePositionUpdate)
+  // Modals usually open and close with a transition, so update when it ends
+  // rather than waiting for the position fallback
+  document.addEventListener('transitionend', schedulePositionUpdate, { capture: true })
+  document.addEventListener('animationend', schedulePositionUpdate, { capture: true })
+  startPositionFallback()
+}
+
+function stopPositionTracking() {
+  if (!trackingPositions) return
+  trackingPositions = false
+  window.removeEventListener('scroll', schedulePositionUpdate, { capture: true })
+  window.removeEventListener('resize', schedulePositionUpdate)
+  document.removeEventListener('transitionend', schedulePositionUpdate, { capture: true })
+  document.removeEventListener('animationend', schedulePositionUpdate, { capture: true })
+  stopPositionFallback()
 }
 
 /** Modal dialogs and popovers render in the top layer, above anything in body */
@@ -261,7 +297,7 @@ function injectIconIntoInput(input) {
 
   const icon = document.createElement('img')
   icon.className = ICON_CLASS
-  icon.src = iconDataUrl || ''
+  icon.src = ICON_DATA_URL
   icon.alt = ''
   icon.title = iconTitle()
   icon.setAttribute('aria-label', iconTitle())
@@ -319,7 +355,7 @@ function injectIconIntoInput(input) {
 
   updateButtonPosition(input, wrapper)
   trackedInputs.set(input, { wrapper, intersectionObserver, resizeObserver })
-  startPositionFallback()
+  startPositionTracking()
 }
 
 /** Set the value through the native setter so React and similar frameworks see the change */
@@ -449,21 +485,10 @@ function removeAllInjected() {
   closeAliasPicker()
   // untrackInput also clears the marker on inputs inside shadow roots
   Array.from(trackedInputs.keys()).forEach(untrackInput)
-  stopPositionFallback()
+  stopPositionTracking()
   document.querySelectorAll(`[${HIDDEN_ATTR}="true"]`).forEach((el) => {
     el.removeAttribute(HIDDEN_ATTR)
   })
-}
-
-function setupScrollAndResizeListeners() {
-  if (window._addyScrollResizeSetup) return
-  window._addyScrollResizeSetup = true
-  window.addEventListener('scroll', schedulePositionUpdate, { passive: true, capture: true })
-  window.addEventListener('resize', schedulePositionUpdate)
-  // Modals usually open and close with a transition, so update when it ends
-  // rather than waiting for the position fallback
-  document.addEventListener('transitionend', schedulePositionUpdate, { capture: true })
-  document.addEventListener('animationend', schedulePositionUpdate, { capture: true })
 }
 
 function isLoggedIn(apiToken) {
@@ -499,6 +524,12 @@ function scheduleFlush() {
 
 function flushScan() {
   scanTimer = null
+  // A hidden tab waits. One full scan when it is shown again covers what was missed.
+  if (document.hidden) {
+    if (pendingRoots.size) pendingFullScan = true
+    pendingRoots = new Set()
+    return
+  }
   const full =
     pendingFullScan || (fullScanDue && Date.now() - lastFullScanAt >= FULL_SCAN_MIN_INTERVAL_MS)
   let roots
@@ -511,17 +542,47 @@ function flushScan() {
   }
   pendingRoots = new Set()
   pendingFullScan = false
-  if (roots.length) scanAndInject(roots)
-  schedulePositionUpdate()
+  if (full) {
+    runWhenIdle(() => {
+      scanAndInject(roots)
+      schedulePositionUpdate()
+    })
+  } else {
+    if (roots.length) scanAndInject(roots)
+    schedulePositionUpdate()
+  }
   // A burst that ended before the full-scan interval still gets one trailing full scan
   if (fullScanDue) scheduleFlush()
 }
 
 /**
+ * Walking the whole page is the costly scan, so it runs when the page is idle.
+ * Skipped if the icon was turned off or the tab was hidden while it waited.
+ */
+function runWhenIdle(scan) {
+  const run = () => {
+    if (!mutationObserver) return
+    if (document.hidden) {
+      pendingFullScan = true
+      return
+    }
+    scan()
+  }
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(run, { timeout: FULL_SCAN_IDLE_TIMEOUT_MS })
+  } else {
+    run()
+  }
+}
+
+/**
  * Added subtrees are scanned soon after a burst of mutations. The whole page is
  * rescanned at most every FULL_SCAN_MIN_INTERVAL_MS for fields that were hidden.
+ * While the tab is hidden nothing is scanned or kept. It is noted that a full
+ * scan is owed for when the tab is shown.
  */
 function onMutations(records) {
+  const hidden = document.hidden
   let pageChanged = false
   for (const record of records) {
     if (isOwnNode(record.target)) continue
@@ -531,14 +592,33 @@ function onMutations(records) {
     for (const node of record.addedNodes) {
       if (isOwnNode(node)) continue
       pageChanged = true
-      if (node.nodeType === Node.ELEMENT_NODE) pendingRoots.add(node)
+      if (!hidden && node.nodeType === Node.ELEMENT_NODE) pendingRoots.add(node)
     }
   }
   if (!pageChanged) return
+  if (hidden) {
+    pendingFullScan = true
+    return
+  }
   fullScanDue = true
   if (pendingRoots.size > MAX_INCREMENTAL_ROOTS) pendingFullScan = true
   scheduleFlush()
 }
+
+/** Catch up when the tab is shown, and stop the position timer when it is hidden */
+function onVisibilityChange() {
+  if (document.hidden) {
+    stopPositionFallback()
+    return
+  }
+  if (trackingPositions) {
+    startPositionFallback()
+    schedulePositionUpdate()
+  }
+  if (mutationObserver && (pendingFullScan || fullScanDue || pendingRoots.size)) scheduleFlush()
+}
+
+document.addEventListener('visibilitychange', onVisibilityChange)
 
 function observeShadowRoot(shadowRoot) {
   if (!mutationObserver || observedShadowRoots.has(shadowRoot)) return
@@ -565,24 +645,11 @@ function stopMutationObserver() {
 }
 
 function run(showIcon, loggedIn) {
-  const shouldShow = showIcon && loggedIn
-  if (shouldShow) {
-    setupScrollAndResizeListeners()
-    if (iconDataUrl) {
-      ensureMutationObserver()
-      scanAndInject()
-    } else {
-      browser.runtime
-        .sendMessage({ type: 'GET_ICON_DATA_URL' })
-        .then((response) => {
-          if (response && response.dataUrl) {
-            iconDataUrl = response.dataUrl
-            ensureMutationObserver()
-            scanAndInject()
-          }
-        })
-        .catch(() => {})
-    }
+  if (showIcon && loggedIn) {
+    ensureMutationObserver()
+    // A tab opened in the background is scanned when it is first shown
+    if (document.hidden) pendingFullScan = true
+    else scanAndInject()
   } else {
     stopMutationObserver()
     removeAllInjected()
@@ -629,17 +696,39 @@ browser.storage.onChanged.addListener((changes, areaName) => {
   }
 })
 
-browser.runtime.onMessage.addListener((message) => {
+/**
+ * Copy text from a page that may not have had a recent click or key press.
+ * Returns whether the browser accepted the copy. Focus goes back to where it was.
+ */
+function copyText(text) {
+  const parent = document.body || document.documentElement
+  if (!parent) return false
+  const previousFocus = document.activeElement
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.setAttribute('aria-hidden', 'true')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '0'
+  textarea.style.left = '0'
+  textarea.style.opacity = '0'
+  parent.appendChild(textarea)
+  textarea.select()
+  let copied = false
+  try {
+    copied = document.execCommand('copy')
+  } catch (_) {}
+  textarea.remove()
+  try {
+    if (previousFocus && previousFocus !== document.body)
+      previousFocus.focus({ preventScroll: true })
+  } catch (_) {}
+  return copied
+}
+
+// The background tells the user when the copy did not happen
+browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'COPY_TO_CLIPBOARD' && message.text) {
-    const textarea = document.createElement('textarea')
-    textarea.value = message.text
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    document.body.appendChild(textarea)
-    textarea.select()
-    try {
-      document.execCommand('copy')
-    } catch (_) {}
-    document.body.removeChild(textarea)
+    sendResponse({ copied: copyText(message.text) })
   }
 })
